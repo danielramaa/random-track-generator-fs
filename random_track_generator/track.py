@@ -32,10 +32,15 @@ class SimType(Enum):
         Output FSSIM compatible .yaml file.
     2. FSDS:
         Output FSDS compatible .csv file 
+    3. GPX:
+        Output .gpx file with cones as waypoints.
+    4. INVICTASIM:
+        Output invictasim compatible .yaml file.
     """
     FSSIM = 1
     FSDS = 2
     GPX = 3
+    INVICTASIM = 4
 
 class Preset(Enum):
     """
@@ -68,13 +73,14 @@ class Track:
         """
         return self.cones_left, self.cones_right
 
-    def save(self, location: str | Path, sim_type: SimType | str, *,
+    def save(self, location: str | Path, sim_type: SimType | str, *, name: str = "random_track",
              lat_offset: float = 0.0, lon_offset: float = 0.0, z_offset: float = 0.0):
         """ Saves track in specified format for use in different simulators.
 
         Args:
             location: Location to save track to.
-            sim_type: Format to save track in. Must be either "fssim", "fsds" or "gpx".
+            sim_type: Format to save track in. Must be either "fssim", "fsds", "gpx" or "invictasim".
+            name: File name without extension. An existing file with this name is overwritten.
             lat_offset: Latitude offset for GPX output format, in degrees.
             lon_offset: Longitude offset for GPX output format, in degrees.
             z_offset: Altitude offset for GPX output format, in meters.
@@ -83,7 +89,7 @@ class Track:
         path = Path(location)
 
         if sim_type == SimType.FSSIM:
-            with open(path / "random_track.yaml", 'w') as f:
+            with open(path / f"{name}.yaml", 'w') as f:
                 yaml.dump({
                     'cones_left': self.cones_left.tolist(),
                     'cones_right': self.cones_right.tolist(),
@@ -94,7 +100,7 @@ class Track:
                 }, f)
 
         elif sim_type == SimType.FSDS:
-            out = path / "random_track.csv"
+            out = path / f"{name}.csv"
             with open(out, 'w') as f:
                 for cone in self.cones_left:
                     f.write(f"blue,{cone[0]},{cone[1]},0,0.01,0.01,0\n")
@@ -104,6 +110,17 @@ class Track:
                 f.write("big_orange,4.7,-2.2,0,0.01,0.01,0\n")
                 f.write("big_orange,7.3,2.2,0,0.01,0.01,0\n")
                 f.write("big_orange,7.3,-2.2,0,0.01,0.01,0\n")
+
+        elif sim_type == SimType.INVICTASIM:
+            cones = [[*cone, "blue_cone"] for cone in self.cones_left.tolist()]
+            cones += [[*cone, "yellow_cone"] for cone in self.cones_right.tolist()]
+            cones += [[7.68, 4, "large_orange_cone"], [7.68, -4, "large_orange_cone"]]
+            with open(path / f"{name}.yaml", 'w') as f:
+                yaml.dump({'track': {
+                    'start_position': [0, 0],
+                    'timing_line': [[0, -5], [0, 5]],
+                    'cones': cones,
+                }}, f, default_flow_style=None, sort_keys=False, width=float("inf"))
 
         elif sim_type == SimType.GPX:
             gpx = gpxpy.gpx.GPX()
@@ -117,4 +134,4 @@ class Track:
                 lon = lon_offset + cone[0] * deg_per_m_lon
                 gpx.waypoints.append(gpxpy.gpx.GPXWaypoint(latitude=lat, longitude=lon, elevation=z_offset))
 
-            (path / "random_track.gpx").write_text(gpx.to_xml())
+            (path / f"{name}.gpx").write_text(gpx.to_xml())

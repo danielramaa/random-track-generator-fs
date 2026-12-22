@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Generated tracks now follow Formula Student Rules 2027, D 8.1. Existing seeds give different tracks
+- Tracks are 3.5 m wide instead of 3 m
+- The `small` preset is larger, to reach the 200 m minimum lap length
+- Presets now use their own `mode` unless one is passed
+- `generate_track()` raises `RuntimeError` when no compliant track is found, instead of retrying forever
+
+### Added
+
+- `invictasim` output format, and a `name` argument in `Track.save()`
+
+### Fixed
+
+- `generate_track()` no longer hangs on some seeds
+
 ## [1.0.0] - 2026-02-28
 
 ### Breaking Changes

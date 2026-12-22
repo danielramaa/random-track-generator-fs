@@ -1,23 +1,30 @@
 import yaml
 import numpy as np
 from pathlib import Path
-from scipy import signal, spatial, interpolate
+from scipy import spatial, interpolate
 from shapely.geometry.polygon import Point, LineString, Polygon
 
 from .geometry import closest_node, clockwise_sort, curvature, arc_length, transformation_matrix
 from .track import Track, Mode, Preset
 
 PRESET_PARAMS: dict[Preset, dict] = {
-    Preset.SMALL:  dict(n_points=15, n_regions=3, min_bound=0., max_bound=50.,   mode=Mode.EXTEND),
+    Preset.SMALL:  dict(n_points=15, n_regions=5, min_bound=0., max_bound=80.,   mode=Mode.EXTEND),
     Preset.MEDIUM: dict(n_points=30, n_regions=10, min_bound=0., max_bound=100., mode=Mode.RANDOM),
     Preset.LARGE:  dict(n_points=60, n_regions=20, min_bound=0., max_bound=150., mode=Mode.RANDOM),
 }
 
-TRACK_WIDTH = 3.                   # [m]
-CONE_SPACING = 5.                  # [m]
+# Limits from Formula Student Rules 2027, D 8.1
+MIN_LAP_LENGTH = 200.              # [m]
+MAX_LAP_LENGTH = 500.              # [m]
+MAX_STRAIGHT_LENGTH = 80.          # [m]
+
+TRACK_WIDTH = 3.5                  # [m], above the 3 m minimum because straight lines between cones cut corners
+CONE_SPACING = 3.                  # [m]
 LENGTH_START_AREA = 6.             # [m]
 CURVATURE_THRESHOLD = 1. / 3.75    # [m^-1]
 STRAIGHT_THRESHOLD = 1. / 100.     # [m^-1]
+MAX_ATTEMPTS = 500
+MAX_SELECTIONS = 20                # Region selections to try per Voronoi diagram
 
 def _bounded_voronoi(input_points: np.ndarray, bounding_box: np.ndarray) -> spatial.Voronoi:
     """
@@ -61,8 +68,8 @@ def _create_track(n_points: int,
                   n_regions: int, 
                   min_bound: float, 
                   max_bound: float, 
-                  mode: Mode | str = Mode.EXPAND,
-                  seed: int | None = None) -> Track:
+                  mode: Mode,
+                  rng: np.random.Generator) -> Track:
     """
     Creates a track from the vertices of a Voronoi diagram.
     1.  Create bounded Voronoi diagram.
@@ -73,23 +80,24 @@ def _create_track(n_points: int,
     6.  If curvature threshold is exceeded, remove vertice where the curvature is the highest from its set.
         Repeat steps 4-6 until curvature is within limimts.
     7.  Check if track does not cross itself. If so, go to step 2 and reiterate.
-    8.  Find long enough straight section to place start line and start position.
+    8.  Check lap and straight lengths, and find long enough straight section to place start line and start position.
     9.  Translate and rotate track to origin.
 
     Args:
-        seed: seed for random number generator.
+        rng: Random number generator.
     
     Returns:
         Generated track object.
-    """
-    rng = np.random.default_rng(seed)
 
+    Raises:
+        ValueError: If the track does not comply with the rules or has no place to start.
+    """
     # Create bounded Voronoi diagram
     input_points = rng.uniform(min_bound, max_bound, (n_points, 2))
     bounding_box = np.array([min_bound, max_bound] * 2)
     vor = _bounded_voronoi(input_points, bounding_box)
 
-    while True:
+    for _ in range(MAX_SELECTIONS):
         
         if mode == Mode.EXPAND:
             # Pick a random point and find its n closest neighbours
@@ -143,14 +151,10 @@ def _create_track(n_points: int,
             abs_curvature = np.abs(k)
             
             # Check if curvature exceeds threshold
-            peaks, _ = signal.find_peaks(abs_curvature)
-            exceeded_peaks = abs_curvature[peaks] > CURVATURE_THRESHOLD
-            max_peak_index = abs_curvature[peaks].argmax()
-            is_curvature_exceeded = exceeded_peaks[max_peak_index]
+            max_peak = abs_curvature.argmax()
             
-            if is_curvature_exceeded:
+            if abs_curvature[max_peak] > CURVATURE_THRESHOLD:
                 # Find vertice where curvature is exceeded and delete vertice from sorted vertices. Reiterate
-                max_peak = peaks[max_peak_index]
                 peak_coordinate = (x[max_peak], y[max_peak])
                 vertice = closest_node(peak_coordinate, sorted_vertices, k=0)
                 sorted_vertices = np.delete(sorted_vertices, vertice, axis=0)
@@ -170,36 +174,42 @@ def _create_track(n_points: int,
         if track.is_valid and track_left.is_valid and track_right.is_valid:
             if track.geom_type == track_left.geom_type == track_right.geom_type == 'Polygon':
                 break
+    else:
+        raise ValueError("Unable to find a track that does not cross itself.")
+
+    if not MIN_LAP_LENGTH <= track.length <= MAX_LAP_LENGTH:
+        raise ValueError(f"Lap length of {track.length:.0f} m is outside {MIN_LAP_LENGTH:.0f}-{MAX_LAP_LENGTH:.0f} m.")
 
     # Calculate cone spacing        
-    cone_spacing_left = np.linspace(0, track_left.length, np.ceil(track_left.length / TRACK_WIDTH).astype(int) + 1)[:-1]
-    cone_spacing_right= np.linspace(0, track_right.length, np.ceil(track_right.length / TRACK_WIDTH).astype(int) + 1)[:-1]
+    cone_spacing_left = np.linspace(0, track_left.length, np.ceil(track_left.length / CONE_SPACING).astype(int) + 1)[:-1]
+    cone_spacing_right= np.linspace(0, track_right.length, np.ceil(track_right.length / CONE_SPACING).astype(int) + 1)[:-1]
         
     # Determine coordinates of cones
     cones_left = np.asarray([np.asarray(track_left.exterior.interpolate(sp).xy).flatten() for sp in cone_spacing_left])
     cones_right = np.asarray([np.asarray(track_right.exterior.interpolate(sp).xy).flatten() for sp in cone_spacing_right])
 
     # Find straight section in track that is at least the length of the start area
-    # If such a section cannot be found, adjust the straight_threshold and length_start_area variables
-    # There is only a chance of this happening if n_regions == 1 
     straight_threshold = STRAIGHT_THRESHOLD if abs_curvature.min() < STRAIGHT_THRESHOLD else abs_curvature.min() + 0.1
     straight_sections = abs_curvature[:-1] <= straight_threshold
     distances = arc_length(x, y, 1 / abs_curvature)
-    length_straights = distances * straight_sections
+    # Go around twice to include straights that cross the start/end point of the spline
+    length_straights = np.tile(distances * straight_sections, 2)
 
     # Find cumulative length of straight sections
     for i in range(1, len(length_straights)):
         if length_straights[i]:
             length_straights[i] += length_straights[i-1]
             
+    if length_straights.max() > MAX_STRAIGHT_LENGTH:
+        raise ValueError(f"Straight is longer than {MAX_STRAIGHT_LENGTH:.0f} m.")
+
     # Find start line and start pose
-    length_start_area = LENGTH_START_AREA if length_straights.max() > LENGTH_START_AREA else length_straights.max()
-    try:
-        start_line_index = np.where(length_straights > length_start_area)[0][0]
-    except IndexError:
-        raise Exception("Unable to find suitable starting position. Try to decrease the length of the starting area or different input parameters.")
+    start_line_indices = np.where(length_straights[:len(distances)] > LENGTH_START_AREA)[0]
+    if len(start_line_indices) == 0:
+        raise ValueError("Unable to find suitable starting position.")
+    start_line_index = start_line_indices[0]
     start_line = np.array([x[start_line_index], y[start_line_index]])
-    start_position = np.asarray(track.exterior.interpolate(np.sum(distances[:start_line_index]) - length_start_area)).flatten()
+    start_position = np.asarray(track.exterior.interpolate(np.sum(distances[:start_line_index]) - LENGTH_START_AREA)).flatten()
     start_position = np.array([start_position[0].x, start_position[0].y]) 
     start_heading = float(np.arctan2(*(start_line - start_position)))
 
@@ -217,7 +227,7 @@ def generate_track(preset: Preset | str | None = None,
                    n_regions: int | None = None, 
                    min_bound: float | None = None, 
                    max_bound: float | None = None, 
-                   mode: Mode | str = Mode.RANDOM,
+                   mode: Mode | str | None = None,
                    seed: int | None = None) -> Track:
     """
     Generates a track from the vertices of a Voronoi diagram.
@@ -232,7 +242,7 @@ def generate_track(preset: Preset | str | None = None,
         n_regions: Number of regions in the Voronoi diagram.
         min_bound: Minimum boundary value for the track.
         max_bound: Maximum boundary value for the track.
-        mode: Mode of generation.
+        mode: Mode of generation. Defaults to the mode of the preset, or "random" without a preset.
         seed: Random seed for reproducibility.
 
     Returns:
@@ -241,6 +251,7 @@ def generate_track(preset: Preset | str | None = None,
     Raises:
         ValueError: If required parameters are missing (no preset given and
             not all of n_points, n_regions, min_bound, max_bound are set).
+        RuntimeError: If no rules-compliant track is found with these parameters.
 
     Examples:
         >>> generate_track("medium")
@@ -259,7 +270,8 @@ def generate_track(preset: Preset | str | None = None,
     if n_regions is not None: params["n_regions"] = n_regions
     if min_bound is not None: params["min_bound"] = min_bound
     if max_bound is not None: params["max_bound"] = max_bound
-    params["mode"] = Mode[mode.upper()] if isinstance(mode, str) else Mode(mode)        
+    if mode is not None:      params["mode"]      = Mode[mode.upper()] if isinstance(mode, str) else Mode(mode)
+    params.setdefault("mode", Mode.RANDOM)
 
     required = ("n_points", "n_regions", "min_bound", "max_bound")
     missing = [r for r in required if r not in params]
@@ -269,12 +281,14 @@ def generate_track(preset: Preset | str | None = None,
             "Provide a preset or set them explicitly."
         )
 
-    while True:
+    # Share one generator between attempts, so that a retry with a fixed seed gives a different track
+    rng = np.random.default_rng(seed)
+    for _ in range(MAX_ATTEMPTS):
         try:
-            track = _create_track(**params, seed=seed)
-            return track
-        except:
-            continue
+            return _create_track(**params, rng=rng)
+        except Exception as e:
+            error = e
+    raise RuntimeError(f"No rules-compliant track found in {MAX_ATTEMPTS} attempts. Try different parameters.") from error
 
 def load_track(name: str) -> Track:
     """
